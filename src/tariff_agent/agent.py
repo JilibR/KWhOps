@@ -43,6 +43,7 @@ def _configure_mlflow() -> None:
     if experiment_name:
         mlflow.set_experiment(experiment_name)
 
+    # Enable LangChain/OpenAI autologging if available
     for autolog_fn in (
         getattr(getattr(mlflow, "langchain", None), "autolog", None),
         getattr(getattr(mlflow, "openai", None), "autolog", None),
@@ -55,9 +56,6 @@ def _configure_mlflow() -> None:
             except Exception as exc:
                 print(f"[MLflow autolog warning] {exc}")
 
-
-# Configure MLflow before building or invoking the model
-_configure_mlflow()
 
 
 @tool

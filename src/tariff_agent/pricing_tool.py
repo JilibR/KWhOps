@@ -13,7 +13,6 @@ from utils.clean_csv import load_clean_vtest_csv
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CACHE_PATH = PROJECT_ROOT / "data" / "tariffs_precomputed.json"
-# 5 consumption tiers covering different property sizes / usage profiles
 DEFAULT_KWH_TIERS: list[float] = [2000.0, 3500.0, 5000.0, 7500.0, 10000.0]
 
 
@@ -23,9 +22,7 @@ class TariffOffer(BaseModel):
     provider: str
     offer_name: str
     energy_type: str = Field(pattern="^(electricity|gas)$")
-    # Energy price converted from c€/kWh to €/kWh
     price_per_kwh_eur: float = Field(gt=0)
-    # Annual fixed fee per offer in EUR (defaults to 0.0 if not in CSV)
     annual_fixed_fee_eur: float = Field(ge=0)
 
 
@@ -39,7 +36,6 @@ class CostEstimate(BaseModel):
     estimated_monthly_cost_eur: float
 
 
-# Maps Belgian V-test long-format column names to internal English field names
 RENAME_MAP: dict[str, str] = {
     "Energietype": "energy_type",
     "Handelsnaam": "provider",
@@ -48,12 +44,15 @@ RENAME_MAP: dict[str, str] = {
     "Prijs": "price",
 }
 
-# Target price components expressed in c€/kWh to sum per offer
+# Variable components in c€/kWh
 PARTS: list[str] = [
     "Enkelvoudige meter dagtarief (c€/kWh)",
     "Kosten groene stroom (c€/kWh)",
     "Kosten WKK (c€/kWh)",
 ]
+
+# Fixed annual fee component in €/year
+FIXED_FEE_PART = "Vaste vergoeding (€)"
 
 
 def _to_float(val: object) -> float | None:
@@ -71,15 +70,15 @@ def _select_latest_month_rows(df: pd.DataFrame, month_col: str = "Maand") -> pd.
     if month_col not in df.columns or df.empty:
         return df
 
-    cleaned = df[month_col].astype(str).str.strip()
-    non_empty = cleaned[
-        cleaned.ne("") & cleaned.str.lower().ne("nan") & cleaned.str.lower().ne("none")
+    df_cleaned = df[month_col].astype(str).str.strip()
+    df_non_empty = df_cleaned[
+        df_cleaned.ne("") & df_cleaned.str.lower().ne("nan") & df_cleaned.str.lower().ne("none")
     ]
-    if non_empty.empty:
+    if df_non_empty.empty:
         return df
 
-    latest_value = non_empty.iloc[-1]
-    return df[cleaned == latest_value]
+    latest_value = df_non_empty.iloc[-1]
+    return df[df[month_col] == latest_value]
 
 
 def _prepare_latest_month_df(
@@ -106,20 +105,35 @@ def build_offers(
         if "price" in df_prepared.columns:
             df_prepared["price"] = df_prepared["price"].map(_to_float)
 
-    df_filtered = df_prepared[df_prepared["price_part"].isin(PARTS)]
+    target_parts = [*PARTS, FIXED_FEE_PART]
+    df_filtered = df_prepared[df_prepared["price_part"].isin(target_parts)]
 
     offers: list[TariffOffer] = []
     for (energy, provider, product), grp in df_filtered.groupby(
         ["energy_type", "provider", "offer_name"], dropna=False
     ):
         parts_summary = grp.groupby("price_part", as_index=False)["price"].mean()
+        part_values = dict(zip(parts_summary["price_part"], parts_summary["price"]))
+
         normalized_energy = (
             "gas" if str(energy).strip().lower() in {"aardgas", "gas"} else "electricity"
         )
-        # Convert sum from c€/kWh to €/kWh
-        price_eur_kwh = round(float(parts_summary["price"].sum()) / 100.0, 6)
+
+        # Sum variable parts (c€/kWh) and convert to €/kWh
+        kwh_cents = sum(
+            float(part_values[p]) for p in PARTS if p in part_values and pd.notna(part_values[p])
+        )
+        price_eur_kwh = round(kwh_cents / 100.0, 6)
         if price_eur_kwh <= 0:
             continue
+
+        # Extract "Vaste vergoeding (€)" if present, otherwise fallback to fixed_fee_eur
+        raw_fixed = part_values.get(FIXED_FEE_PART)
+        offer_fixed_fee = (
+            round(float(raw_fixed), 2)
+            if raw_fixed is not None and pd.notna(raw_fixed)
+            else fixed_fee_eur
+        )
 
         offers.append(
             TariffOffer(
@@ -127,7 +141,7 @@ def build_offers(
                 offer_name=str(product).strip(),
                 energy_type=normalized_energy,
                 price_per_kwh_eur=price_eur_kwh,
-                annual_fixed_fee_eur=fixed_fee_eur,
+                annual_fixed_fee_eur=offer_fixed_fee,
             )
         )
 
@@ -183,24 +197,34 @@ def precompute_all_tiers(
     energy_types: list[str] | None = None,
     cache_path: Path = DEFAULT_CACHE_PATH,
 ) -> dict[str, dict[str, list[dict]]]:
-    """Precompute cost estimates across 5 kWh tiers once and write them to JSON."""
+    """Precompute electricity cost estimates across 5 kWh tiers and write them to JSON."""
     cfg = get_settings()
     csv_path = getattr(cfg, "vtest_csv_path", None) or getattr(cfg, "VTEST_CSV_PATH", "data/vtest.csv")
     fixed_fee = float(
         getattr(cfg, "annual_fixed_fee_eur", None)
         or getattr(cfg, "ANNUAL_FIXED_FEE_EUR", 0.0)
     )
-    offers = load_offers_from_csv(csv_path, fixed_fee_eur=fixed_fee, sep=";")
+
+    offers = [
+        offer
+        for offer in load_offers_from_csv(csv_path, fixed_fee_eur=fixed_fee, sep=";")
+        if offer.energy_type == "electricity" and offer.annual_fixed_fee_eur > 0
+    ]
 
     tiers = kwh_tiers or DEFAULT_KWH_TIERS
-    types = energy_types or ["electricity", "gas"]
-
-    cache_payload: dict[str, dict[str, list[dict]]] = {}
-    for etype in types:
-        cache_payload[etype] = {}
-        for kwh in tiers:
-            estimates = calculate_annual_cost(annual_kwh=kwh, energy_type=etype, offers=offers)
-            cache_payload[etype][str(int(kwh))] = [est.model_dump() for est in estimates]
+    cache_payload: dict[str, dict[str, list[dict]]] = {
+        "electricity": {
+            str(int(kwh)): [
+                est.model_dump()
+                for est in calculate_annual_cost(
+                    annual_kwh=kwh,
+                    energy_type="electricity",
+                    offers=offers,
+                )
+            ]
+            for kwh in tiers
+        }
+    }
 
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache_path.write_text(
@@ -220,7 +244,9 @@ def lookup_precomputed_cost(
     if annual_kwh <= 0:
         raise ValueError("annual_kwh must be greater than 0")
     if not cache_path.exists():
-        precompute_all_tiers(cache_path=cache_path)
+        raise FileNotFoundError(
+            f"Precomputed cache not found at {cache_path}. Run precompute_all_tiers() first."
+        )
 
     raw_cache = json.loads(cache_path.read_text(encoding="utf-8"))
     normalized_type = "gas" if energy_type.strip().lower() in {"aardgas", "gas"} else "electricity"
