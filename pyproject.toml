@@ -45,4 +45,7 @@ packages = ["src/tariff_agent"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = [".", "src"]
+pythonpath = ["."]
+filterwarnings = [
+    "ignore::sqlalchemy.exc.SADeprecationWarning:mlflow.*",
+]
