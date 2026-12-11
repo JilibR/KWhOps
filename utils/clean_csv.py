@@ -1,5 +1,7 @@
 from pathlib import Path
+
 import pandas as pd
+
 from tariff_agent.config import get_settings
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent

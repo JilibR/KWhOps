@@ -53,7 +53,7 @@ def _configure_mlflow() -> None:
                 autolog_fn(log_models=False)
             except TypeError:
                 autolog_fn()
-            except Exception as exc:
+            except (RuntimeError, ImportError, AttributeError, ValueError, OSError) as exc:
                 print(f"[MLflow autolog warning] {exc}")
 
 
